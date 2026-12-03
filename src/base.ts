@@ -514,13 +514,16 @@ const ESCAPES: {[key: string]: string} = {
 
 type Argv = [value: string, isFlag: boolean][];
 
+export function argIsFlag(arg: string): boolean {
+    return Boolean(arg.match(/^-[a-zA-Z]+$/));
+}
+
 function parseArgv(data: string, noArgvParse?: boolean): Argv {
     if (noArgvParse) {
         return data.split(' ').map(x => [x, false]);
     }
     let out: Argv = [];
     let currentArg = '';
-    let currentIsFlag = false;
     let quoteMode: 'none' | 'single' | 'double' = 'none';
     for (let i = 0; i < data.length; i++) {
         let char = data[i];
@@ -564,18 +567,14 @@ function parseArgv(data: string, noArgvParse?: boolean): Argv {
                 quoteMode = 'none';
             }
         } else if ((char === ' ' || char === '\n') && quoteMode === 'none') {
-            out.push([currentArg, currentIsFlag]);
+            out.push([currentArg, argIsFlag(currentArg)]);
             currentArg = '';
-            currentIsFlag = false;
         } else {
-            if (char === '-' && currentArg.length === 0) {
-                currentIsFlag = true;
-            }
             currentArg += char;
         }
     }
     if (currentArg.length > 0) {
-        out.push([currentArg, currentIsFlag]);
+        out.push([currentArg, argIsFlag(currentArg)]);
     }
     return out;
 }
