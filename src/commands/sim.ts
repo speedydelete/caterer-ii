@@ -846,11 +846,12 @@ addCommand(
             throw new BotError(`Page does not exist (highest page is ${maxPage})`);
         }
         let pageData = data.slice(realPage * 10, (realPage + 1) * 10);
-        let title = `Most popular rules (page ${page} of ${maxPage})`;
-        let out = pageData.map(x => x[0] + ': ' + x[1]).join('\n');
-        return {
-            type: 'message-spec',
-            value: {embeds: [createEmbed(title, out)]},
-        };
+        return {type: 'number', value: pageData.length};
+        // let title = `Most popular rules (page ${page} of ${maxPage})`;
+        // let out = pageData.map(x => x[0] + ': ' + x[1]).join('\n');
+        // return {
+        //     type: 'message-spec',
+        //     value: {embeds: [createEmbed(title, out)]},
+        // };
     },
 );
