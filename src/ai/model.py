@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -17,12 +18,12 @@ SPECIAL_TOKENS = ['<|pad|>', '<|endoftext|>', '<|user|>', '<|bot|>']
 
 @dataclass
 class ModelConfig:
-    vocab_size: int = 4096
-    d_model: int = 384
-    n_layers: int = 6
-    n_heads: int = 6
-    d_ff: int = 1024
-    max_seq_len: int = 256
+    vocab_size: int = 8192
+    d_model: int = 768
+    n_layers: int = 8
+    n_heads: int = 12
+    d_ff: int = 2048
+    max_seq_len: int = 512
     dropout: float = 0.05
 
 
@@ -37,13 +38,11 @@ class RMSNorm(nn.Module):
         norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
         return norm * self.weight
 
-
 def precompute_rope(head_dim: int, max_seq_len: int, theta: float = 10000.0):
     freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
     t = torch.arange(max_seq_len).float()
     freqs = torch.outer(t, freqs)
     return torch.cos(freqs), torch.sin(freqs)
-
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     seq_len = x.size(2)
@@ -200,22 +199,34 @@ def get_or_train_tokenizer(tok_path: Path, corpus_path: Path, vocab_size: int) -
     tokenizer.save(str(tok_path))
     return tokenizer
 
+def encode_file(txt_path: Path, tokenizer: Tokenizer) -> np.memmap:
+    bin_path = txt_path.with_suffix(".bin")
+    if not bin_path.exists() or bin_path.stat().st_mtime < txt_path.stat().st_mtime:
+        print(f"Tokenizing {txt_path} -> {bin_path} (one-time disk cache)...")
+        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f_in, open(bin_path, "wb") as f_out:
+            batch_lines = []
+            for line in f_in:
+                batch_lines.append(line)
+                if len(batch_lines) >= 2000:
+                    encoded = tokenizer.encode_batch(batch_lines)
+                    ids = [tok_id for enc in encoded for tok_id in enc.ids]
+                    np.asarray(ids, dtype=np.uint16).tofile(f_out)
+                    batch_lines.clear()
+            if batch_lines:
+                encoded = tokenizer.encode_batch(batch_lines)
+                ids = [tok_id for enc in encoded for tok_id in enc.ids]
+                np.asarray(ids, dtype=np.uint16).tofile(f_out)
 
-def encode_file(txt_path: Path, tokenizer: Tokenizer) -> torch.Tensor:
-    text = txt_path.read_text(encoding='utf-8', errors='ignore')
-    ids = tokenizer.encode(text).ids
-    return torch.tensor(ids, dtype=torch.long)
+    return np.memmap(bin_path, dtype=np.uint16, mode="r")
 
-
-def sample_batch(tokens: torch.Tensor, batch_size: int, seq_len: int, device: torch.device):
+def sample_batch(tokens: np.memmap, batch_size: int, seq_len: int, device: torch.device):
     max_start = len(tokens) - seq_len - 1
     if max_start <= 0:
-        raise ValueError(f'Corpus too short ({len(tokens)} tokens) for seq_len={seq_len}.')
-    ix = torch.randint(0, max_start, (batch_size,))
-    x = torch.stack([tokens[i : i + seq_len] for i in ix]).to(device)
-    y = torch.stack([tokens[i + 1 : i + seq_len + 1] for i in ix]).to(device)
+        raise ValueError(f"Corpus too short ({len(tokens)} tokens) for seq_len={seq_len}.")
+    ix = torch.randint(0, max_start, (batch_size,)).tolist()
+    x = torch.stack([torch.from_numpy(tokens[i : i + seq_len].astype(np.int64)) for i in ix]).to(device)
+    y = torch.stack([torch.from_numpy(tokens[i + 1 : i + seq_len + 1].astype(np.int64)) for i in ix]).to(device)
     return x, y
-
 
 def resolve_device(requested: str) -> torch.device:
     if requested == 'auto':
@@ -251,8 +262,7 @@ def cmd_train(args):
 
     model.train()
     t0 = time.time()
-    for step in range(1, args.steps + 1):
-        # Cosine LR decay with 5% warmup
+for step in range(1, args.steps + 1):
         warmup = max(1, int(0.05 * args.steps))
         if step < warmup:
             lr = args.lr * (step / warmup)
@@ -260,15 +270,19 @@ def cmd_train(args):
             progress = (step - warmup) / max(1, args.steps - warmup)
             lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
         for pg in optimizer.param_groups:
-            pg['lr'] = lr
+            pg["lr"] = lr
 
-        x, y = sample_batch(tokens, args.batch_size, cfg.max_seq_len, device)
         optimizer.zero_grad(set_to_none=True)
+        total_loss = 0.0
 
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            _, loss = model(x, y)
+        for _ in range(args.grad_accum):
+            x, y = sample_batch(tokens, args.batch_size, cfg.max_seq_len, device)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                _, loss = model(x, y)
+                loss = loss / args.grad_accum
+            scaler.scale(loss).backward()
+            total_loss += loss.item()
 
-        scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(optimizer)
@@ -276,13 +290,12 @@ def cmd_train(args):
 
         if step % args.log_every == 0 or step == 1:
             elapsed = time.time() - t0
-            print(f'step {step:5d}/{args.steps} | loss {loss.item():.4f} | lr {lr:.2e} | {elapsed:.1f}s')
+            print(f"step {step:5d}/{args.steps} | loss {total_loss:.4f} | lr {lr:.2e} | {elapsed:.1f}s")
 
         if step % args.save_every == 0 or step == args.steps:
-            torch.save({'config': asdict(cfg), 'model': model.state_dict()}, ckpt_path)
+            torch.save({"config": asdict(cfg), "model": model.state_dict()}, ckpt_path)
 
     print(f'Saved checkpoint to {ckpt_path}')
-
 
 def cmd_finetune(args):
     device = resolve_device(args.device)
@@ -342,7 +355,6 @@ def cmd_finetune(args):
     os.replace(tmp_path, ckpt_path)
     print(f'Updated {ckpt_path}')
 
-
 def cmd_run(args):
     device = resolve_device(args.device)
     if device.type == 'cpu' and args.threads > 0:
@@ -377,7 +389,6 @@ def cmd_run(args):
     new_tokens = out_ids[0, len(prompt_ids):].tolist()
     print(tokenizer.decode(new_tokens).strip())
 
-
 def main():
     parser = argparse.ArgumentParser(description='TinyTransformer CLI (GPU Pre-train + CPU Fine-tune/Run)')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -386,9 +397,10 @@ def main():
     p_train = sub.add_parser('train')
     p_train.add_argument('--data', required=True, help='Path to clean pre-training .txt file')
     p_train.add_argument('--out-dir', default='./bot_model')
-    p_train.add_argument('--vocab-size', type=int, default=4096)
-    p_train.add_argument('--seq-len', type=int, default=256)
-    p_train.add_argument('--batch-size', type=int, default=32)
+    p_train.add_argument('--vocab-size', type=int, default=8192)
+    p_train.add_argument('--seq-len', type=int, default=512)
+    p_train.add_argument('--batch-size', type=int, default=8)
+    p_train.add_argument("--grad-accum", type=int, default=8)
     p_train.add_argument('--steps', type=int, default=15000)
     p_train.add_argument('--lr', type=float, default=6e-4)
     p_train.add_argument('--log-every', type=int, default=100)
@@ -402,7 +414,7 @@ def main():
     p_ft.add_argument('--data', required=True, help='Path to recent Discord chat .txt file')
     p_ft.add_argument('--replay-data', default=None, help='Path to small slice of base English .txt')
     p_ft.add_argument('--replay-ratio', type=float, default=0.25)
-    p_ft.add_argument('--freeze-layers', type=int, default=4, help='Freeze bottom N of 6 blocks')
+    p_ft.add_argument('--freeze-layers', type=int, default=6, help='Freeze bottom N of 6 blocks')
     p_ft.add_argument('--batch-size', type=int, default=8)
     p_ft.add_argument('--steps', type=int, default=40)
     p_ft.add_argument('--lr', type=float, default=1e-4)
